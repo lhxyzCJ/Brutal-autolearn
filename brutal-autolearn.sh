@@ -21,9 +21,12 @@ KICK_PORTS="3306 443 8443 8964"
 DEFAULT_RATE_MBPS="100"
 GAIN="20"
 # --- GeoIP-based CN-only + per-region rate (P3TERX/GeoLite.mmdb, v4/v6 agnostic) ---
-# Policy: only CN prefixes get brutal. Wuhan Mobile AS9808 gets 1Gbps,
-# other CN gets DEFAULT_RATE_MBPS. Non-CN is never added; stale non-CN
-# rules are purged (kernel + known.list) on every run.
+# Policy: only CN prefixes get brutal. Wuhan/Hubei AS9808 gets WUHAN_RATE_MBPS,
+# other CN gets DEFAULT_RATE_MBPS. Non-CN is never added; stale non-CN rules are
+# purged (kernel + known.list) on every run. While WUHAN_RATE_MBPS equals
+# DEFAULT_RATE_MBPS there is nothing to tier on, so rate_for_ip short-circuits
+# and skips the ASN/city/subdivision lookups -- give the two different values to
+# actually get a second tier.
 # DBs: /var/lib/GeoIP/GeoLite2-City.mmdb + GeoLite2-ASN.mmdb (mmdb-bin required).
 # Update: monthly cron /etc/cron.d/geoip-update -> /usr/local/bin/geoip-update.sh.
 GEOIP_CITY_DB="/var/lib/GeoIP/GeoLite2-City.mmdb"
@@ -58,6 +61,11 @@ mkdir -p "$STATE_DIR" 2>/dev/null
 touch "$KNOWN_FILE" 2>/dev/null
 
 log() { echo "$(date "+%F %T") $*" >> "$LOG"; }
+
+# Escape an IP for use as a literal inside a sed BRE. An IP is only ever hex
+# digits, ':' and '.', so '.' is the single metacharacter that can appear --
+# callers validate the shape before we get here. Pure-bash, no fork.
+sed_lit() { printf '%s' "${1//./\\.}"; }
 
 # Single-writer guard. The 5s timer can fire while a slower previous run (or a
 # manual run) is still going; two concurrent runs race on the read-modify-write
@@ -103,15 +111,15 @@ snapshot_rules() {
   HAVE_RULE=()
   HAVE_RATE=()
   local dest ip rate
-  while read -r dest _r1; do
+  # One brutalctl list feeding both tables: they have to agree with each other,
+  # and a second netlink dump could observe a different rule set than the first.
+  while read -r dest rate _rest; do
     [ -z "$dest" ] && continue
     ip="${dest%%/*}"
-    [ -n "$ip" ] && HAVE_RULE["$ip"]="$dest"
-  done < <(brutalctl list 2>/dev/null | awk 'NR>1 {print $1}' || true)
-  while read -r ip rate _r2; do
-    [ -z "$ip" ] && continue
+    [ -n "$ip" ] || continue
+    HAVE_RULE["$ip"]="$dest"
     HAVE_RATE["$ip"]="${rate%%.*}"
-  done < <(brutalctl list 2>/dev/null | awk 'NR>1 {ip=$1; sub(/\/.*/, "", ip); rate=$2; sub(/\..*/, "", rate); print ip" "rate}' || true)
+  done < <(brutalctl list 2>/dev/null | awk 'NR>1 {print $1, $2}' || true)
   return 0
 }
 snapshot_rules
@@ -140,7 +148,7 @@ cache_put() {
   if [ ! -f "$CACHE_FILE" ]; then
     echo "#gen $GEOIP_GEN" > "$CACHE_FILE" 2>/dev/null || return 0
   else
-    sed -i "/^$(printf '%s' "$ip" | sed 's/[.[\*^$]/\\&/g') /d" "$CACHE_FILE" 2>/dev/null || true
+    sed -i "/^$(sed_lit "$ip") /d" "$CACHE_FILE" 2>/dev/null || true
   fi
   echo "$ip $cc $rate $(date +%s)" >> "$CACHE_FILE" 2>/dev/null || true
   return 0
@@ -209,7 +217,9 @@ geo_country() {
 
 is_private() {
   case "$1" in
-    127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|::1|fe80:*|fc00:*|fd00:*|"") return 0;;
+    # fc00::/7 (ULA) spans first hextets fc00-fdff, so match the fc/fd prefix.
+    # Matching the bare hextets fc00/fd00 instead silently misses fd01-fdff.
+    127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|::1|fe80:*|fc[0-9a-f]*:*|fd[0-9a-f]*:*|"") return 0;;
     *) return 1;;
   esac
 }
@@ -336,7 +346,7 @@ ensure_rule() {
           log "FAIL-PURGE ${pfx}"
         fi
         unset "HAVE_RULE[$ip]" "HAVE_RATE[$ip]"
-        sed -i "/^${ip} /d" "$KNOWN_FILE" 2>/dev/null || true
+        sed -i "/^$(sed_lit "$ip") /d" "$KNOWN_FILE" 2>/dev/null || true
         forget_ip "$ip"
       fi
       return 0
@@ -393,7 +403,7 @@ if [ "$GEOIP_OK" = "1" ]; then
       else
         log "FAIL-PURGE ${kdest}"
       fi
-      sed -i "/^${kip} /d" "$KNOWN_FILE" 2>/dev/null || true
+      sed -i "/^$(sed_lit "$kip") /d" "$KNOWN_FILE" 2>/dev/null || true
       forget_ip "$kip"
     fi
   done < <(brutalctl list 2>/dev/null | awk 'NR>1 {print $1}' || true)
@@ -456,11 +466,15 @@ for port in $EFFECTIVE_PORTS; do
 done | sort -u > "$CUR_SEEN"
 
 if [ -s "$LAST_SEEN" ]; then
-  comm -12 "$LAST_SEEN" "$CUR_SEEN" | while read -r lport ep; do
+  # Process substitution, not a pipe. A piped `while` body runs in a subshell,
+  # so every HAVE_RULE / HAVE_RATE / GEO_CACHE_* update ensure_rule makes would
+  # be thrown away: one IP seen on two proxy ports gets added and kicked twice,
+  # and the cache miss counter can never report the learned path.
+  while read -r lport ep; do
     [ -z "$ep" ] && continue
     ip="$(endpoint_to_ip "$ep")"
     ensure_rule "$ip" "learned:${lport}"
-  done
+  done < <(comm -12 "$LAST_SEEN" "$CUR_SEEN")
 fi
 mv "$CUR_SEEN" "$LAST_SEEN"
 
