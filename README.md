@@ -107,6 +107,26 @@ systemctl enable --now brutal-cleanup.timer
 | `KICK_PORTS` | `"3306 443 8443 8964"` | 新规则下发后立即踢掉该 IP 在这些端口上的老 TCP，逼客户端重连、首包即 brutal。只保留代理端口，别加 SSH/管理端口；只对新加的 known/learned 生效，`restore` 不踢。 |
 | `LOG` / `STATE_DIR` | 见脚本 | 日志和状态目录，一般不用动。 |
 
+> **`KICK_PORTS` 要覆盖 `PORTS` 实际会学到的代理端口。** `PORTS="auto"` 会把所有
+> 监听的 TCP 端口纳入学习，但 `kick_ip` 只踢 `KICK_PORTS` 里列出的端口。若某个代理
+> 端口没列进去，客户端在它上面的老 TCP 不会被踢，规则虽然下发成功，但要等客户端自己
+> 重连才真正生效 —— 长连接代理上这可能等很久。两个列表按需同步。
+
+**GeoIP（可选，缺库自动降级）**
+
+装上 GeoLite2 mmdb 库（`GeoLite2-City.mmdb` + `GeoLite2-ASN.mmdb`）并装 `mmdb-bin`
+提供的 `mmdblookup` 后启用：**只给 CN 前缀下发 brutal**，非 CN 一律不加，已有的非 CN
+规则每次运行都会被清掉（内核 + `known.list` 一起清）。库或工具缺失时整体降级为
+"全放行 + `DEFAULT_RATE_MBPS`"，不会误封。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `GEOIP_CITY_DB` / `GEOIP_ASN_DB` | `/var/lib/GeoIP/GeoLite2-{City,ASN}.mmdb` | mmdb 库路径。 |
+| `GEO_MATCH_CC` | `"CN"` | 只放行这个国家码，其他一律 purge。 |
+| `WUHAN_RATE_MBPS` | `"100"` | 武汉/湖北 AS9808 的 rate。**与 `DEFAULT_RATE_MBPS` 相等时不做分档**，`rate_for_ip` 会直接短路、跳过 ASN/城市/省份查询（省掉每 IP 1-4 次 `mmdblookup` fork）。想真正分档就把两者设成不同值。 |
+| `GEO_MATCH_ASN` / `GEO_MATCH_CITY` / `GEO_MATCH_REGION` | `"9808"` / `"Wuhan"` / `"Hubei"` | 分档判定用的 ASN / 城市 / 省份，仅在两档速率不同时才被查询。 |
+| — | — | 判定结果按 IP 缓存在 `${STATE_DIR}/geoip.cache`，缓存代数 = 两个 mmdb 的 mtime，所以换库自动失效；稳态下每轮 `GEO-CACHE gen=… hit=… miss=…` 里 hit 应占绝大多数。 |
+
 **brutal-cleanup.sh**
 
 | 变量 | 默认 | 说明 |
