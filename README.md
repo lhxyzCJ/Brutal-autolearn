@@ -59,7 +59,7 @@ Brutal-autolearn/
 │   ├── brutal-autolearn.timer    # 开机 10s 后启动，之后每 5s 跑一次
 │   ├── brutal-cleanup.service
 │   └── brutal-cleanup.timer      # 每年 01/04/07/10 月 1 日 03:00 跑一次
-├── LICENSE               # MIT
+├── LICENSE               # MITNC-1.0
 └── README.md
 ```
 
@@ -193,4 +193,4 @@ rm -rf /var/lib/brutal-autolearn /var/log/brutal-autolearn.log /var/log/brutal-c
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+MITNC-1.0（MIT + NO CLAUDE License），见 [LICENSE](LICENSE)。
